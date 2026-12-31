@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Poke'Catch 地下、团战、路闪与Mega石助手
 // @namespace    pokecatch-ug-helper
-// @version      3.16.7
+// @version      3.16.8
 // @description  路闪选路与自动用果（含室内形态遇敌、目标改道记录与无害弹窗自关）、Mega 保底与刷图、团战重抽、未来蛋序、地下 Mega 晶洞与神奇糖果优先、全起点重放和前瞻排班、可选好友借将与一键发车、化石与机台预测、五类挑战配队对比
 // @match        https://pokecatch-online.app/*
 // @grant        none
@@ -1490,7 +1490,7 @@ return ids;
 }
 function wildTier(id,meta){
 if(!meta.tierCache){
-const shares ={},mega ={};
+const shares ={},mega ={},familyPeak ={};
 for(const h of Object.values(meta.habitats)){
 for(const [key,changes] of Object.entries(h)){
 if(key === 'lv' || key.startsWith('quest:'))continue;
@@ -1501,10 +1501,16 @@ if(total && w > 0)shares[b] =Math.max(shares[b] || 0,100*w/total);
 }
 }
 }
-for(const d of Object.values(meta.dex))if(d.mega)mega[d.num] =Math.max(mega[d.num] || 0,d.bst >= 600 ? 2:1);
-meta.tierCache ={shares,mega,values:{}};
+for(const d of Object.values(meta.dex)){
+if(d.mega)mega[d.num] =Math.max(mega[d.num] || 0,d.bst >= 600 ? 2:1);
+if(d.id === d.num && !d.legendary && !d.mythical){
+const root =basePreEvoId(d.id,meta);
+familyPeak[root] =Math.max(familyPeak[root] || 0,d.bst);
 }
-const{shares,mega,values}=meta.tierCache;
+}
+meta.tierCache ={shares,mega,familyPeak,values:{}};
+}
+const{shares,mega,familyPeak,values}=meta.tierCache;
 id =baseOfId(id,meta.dex);
 if(values[id] != null)return values[id];
 const d =meta.dex[id];
@@ -1513,12 +1519,12 @@ if(d.unique)return 4;
 if(d.legendary || d.mythical)return 3;
 if(d.baby)return Math.min(d.captureRate <= 45 ? 2:d.captureRate <= 120 ? 1:0,...(meta.evos[id] || []).map(v=>wildTier(v,meta)));
 const prev =meta.preEvos[id]?.[0],hasPrev =prev && !meta.dex[prev]?.baby;
-let share =shares[id] || 0,peak =d.bst;
+let share =shares[id] || 0;
 for(let i=id;meta.preEvos[i]?.length && !meta.dex[meta.preEvos[i][0]]?.baby;){
 i =meta.preEvos[i][0];share =Math.max(share,shares[i] || 0);
 }
 const root =basePreEvoId(id,meta);
-for(const m of Object.values(meta.dex))if(m.id === m.num && !m.legendary && !m.mythical && basePreEvoId(m.id,meta)=== root)peak =Math.max(peak,m.bst);
+const peak =Math.max(d.bst,familyPeak[root] || 0);
 const bst =Math.max(d.bst,peak-100);
 const sum =(share >= 15 ? 0:share >= 5 ? 1:2)+(bst >= 500 ? 2:bst >= 400 ? 1:0);
 return values[id] =Math.max(sum >= 3 ? 2:sum === 2 ? 1:0,hasPrev ? Math.max(1,Math.min(2,wildTier(prev,meta))):0,meta.rawCfg.TIER_MIN?.[id] || 0,mega[id] || 0);
@@ -1536,6 +1542,29 @@ const scale =parts.reduce((a,b)=>a+b.p,0);
 parts.forEach((v,i)=> v.p =scale ? v.p/scale:weights[i]/sum);
 return{parts,scale};
 }
+function getFallbackSeen(reg,ci,phaseIdx,meta){
+const cache =(meta.fallbackSeenCache ||= new Map());
+const key =`${reg.key}|${phaseIdx}`;
+let st =cache.get(key);
+if(!st){st ={nextCi:0,cur:new Set(),byCi:new Map()};cache.set(key,st);}
+if(st.byCi.has(ci))return st.byCi.get(ci);
+for(let i =st.nextCi;i <= ci;i++){
+if(meta.chRegionMap[i] === reg){
+for(const step of meta.storyData.chapters[i].steps){
+if(step.pool){
+for(const e of step.pool)st.cur.add(e.id);
+}else if(step.species && step.lv){
+for(const id of step.species)if(!meta.dex[id]?.baby)st.cur.add(id);
+}else{
+for(const e of buildAreaPool(step.areas,step.lv,phaseIdx,meta,i))st.cur.add(e.id);
+}
+}
+}
+st.byCi.set(i,new Set(st.cur));
+}
+st.nextCi =Math.max(st.nextCi,ci + 1);
+return st.byCi.get(ci);
+}
 function fallbackPool(st,ci,ctx,weather,meta){
 const raw =step => step.pool ||(step.species && step.lv ?
 step.species.filter(id=>!meta.dex[id]?.baby).map(id=>({id,min:step.lv[0],max:step.lv[1],w:1})):null);
@@ -1546,10 +1575,7 @@ if(!pool.length)return pool;
 pool =pool.map(x=>({...x,w:(meta.dex[x.id]?.types || []).reduce((w,t)=>w*(effects[t]??1),x.w)}));
 if(!cfg || !st.bg)return pool;
 const total =pool.reduce((s,x)=>s+x.w,0),min =Math.min(...pool.map(e=>e.min)),max =Math.max(...pool.map(e=>e.max));
-const active =[PHASE_KEYS[ctx.phaseIdx],weather],seen =new Set();
-for(let i=0;i<=ci;i++)if(meta.chRegionMap[i] === reg){
-for(const step of meta.storyData.chapters[i].steps)for(const e of raw(step)|| buildAreaPool(step.areas,step.lv,ctx.phaseIdx,meta,i))seen.add(e.id);
-}
+const active =[PHASE_KEYS[ctx.phaseIdx],weather],seen =getFallbackSeen(reg,ci,ctx.phaseIdx,meta);
 for(const rule of cfg.RULES){
 if(rule.area ? !st.areas?.includes(rule.area):rule.place ? rule.place !== st.name:isIndoorRoute(st)|| rule.bg && rule.bg !== st.bg)continue;
 const on =rule.when.every(k=>active.includes(k));
@@ -1748,7 +1774,7 @@ return [save.link?.to,save.travel?.to?.join(','),shinyPool(save).map(m=>m.id+'@'
 }
 function shinyStorage(save,meta){
 const pool =shinyPool(save),open =meta.regions.filter(r=>regionOpen(save,r));
-const kalos =open.some(r=>r.key==='kalos'),mega ={},cache =new Map();
+const kalos =open.some(r=>r.key==='kalos'),cache =new Map();
 const root =id=>{
 if(meta.dex[id]?.mega)id =baseOfId(id,meta.dex);
 while(meta.preEvos[id]?.length)id =meta.preEvos[id][0];
@@ -1756,14 +1782,27 @@ return id;
 };
 const reached =id=>open.some(r=>r.dex && baseOfId(id,meta.dex)>=r.dex[0] && baseOfId(id,meta.dex)<=r.dex[1]);
 const children =id=>(meta.evos[id] || []).filter(x=>meta.dex[x] && root(x)===root(id));
+if(!meta.shinyStorageStatic){
+const mega ={};
 for(const d of Object.values(meta.dex))if(d.mega && !d.legendary && !d.mythical)(mega[d.num] ||= []).push(d.id);
 const one =new Set([...(meta.rawCfg.PENSION?.ONE_ONLY || []),...Object.values(meta.rawCfg.PENSION?.LAYS ||{})]);
+meta.shinyStorageStatic ={mega,one};
+}
+const{mega,one}=meta.shinyStorageStatic;
 const side =reg=>!!save.link &&(reg==='kanto2'?'johto':reg || 'kanto')===save.link.to;
+const bySideFamily =new Map();
+for(const m of pool){
+const fk =side(m.reg)+':'+root(m.id);
+let famCounts =bySideFamily.get(fk);
+if(!famCounts)bySideFamily.set(fk,(famCounts ={}));
+famCounts[m.id] =(famCounts[m.id] || 0)+ 1;
+}
 function duplicates(id,reg){
-const key =id+':'+side(reg);
+const s =side(reg),key =id+':'+s;
 if(cache.has(key))return cache.get(key);
-const counts ={},family =root(id);
-for(const m of pool)if(side(m.reg)===side(reg)&& root(m.id)===family)counts[m.id]=(counts[m.id] || 0)+1;
+const family =root(id);
+const baseCounts =bySideFamily.get(s+':'+family);
+const counts =baseCounts ?{...baseCounts}:{};
 let first =family;
 while(!reached(first)&& children(first).length===1)first=children(first)[0];
 function overflow(){
@@ -1797,8 +1836,27 @@ if(cfg.SHINY_BASE && prev && ![137,233].includes(prev)&& !meta.dex[prev]?.baby)r
 if(!cfg.QUEST?.includes(id))return true;
 if(meta.rawCfg.SOLO && save.dex?.[id]?.n===1 && !meta.rawCfg.PENSION.ONE_ONLY?.includes(id))return true;
 if(cfg.QUEST_SHINY){
-for(const area of Object.values(meta.habitats))for(const [key,ids] of Object.entries(area ||{})){
-if(key.startsWith('quest:')&&(Object.hasOwn(ids,id)|| Object.hasOwn(ids,meta.rootOf(id)))&& save.adv?.gifts?.[key.slice(6)])return true;
+if(!meta.questGiftIndex){
+const idx =new Map();
+for(const area of Object.values(meta.habitats ||{})){
+for(const [key,ids] of Object.entries(area ||{})){
+if(!key.startsWith('quest:')|| !ids || typeof ids !== 'object')continue;
+const gift =key.slice(6);
+for(const sid of Object.getOwnPropertyNames(ids)){
+let list =idx.get(sid);
+if(!list)idx.set(sid,(list =[]));
+if(!list.includes(gift))list.push(gift);
+}
+}
+}
+meta.questGiftIndex =idx;
+}
+const gifts =save.adv?.gifts;
+if(gifts){
+const direct =meta.questGiftIndex.get(String(id));
+if(direct && direct.some(g => gifts[g]))return true;
+const rootGifts =meta.questGiftIndex.get(String(meta.rootOf(id)));
+if(rootGifts && rootGifts.some(g => gifts[g]))return true;
 }
 }
 return false;
@@ -2913,7 +2971,7 @@ const hi =Math.floor(t)+ 1;
 return{low:hi - 1,high:hi,p:t % 1};
 }
 async function trialTeams(G,input,tell,sliced,signal){
-const{ctx,save}=input,{kind,id,day,tier,from}=ctx;
+const{ctx,save}=structuredClone(input),{kind,id,day,tier,from}=ctx;
 const M=G.Game,A=G.Adventure,L=G.LegendZones,C=G.CONFIG,candy=kind==='candy',bloc=kind==='bloc',league=kind==='league';
 const size=candy?C.CANDY_RUN.TEAM:bloc?C.BLOC_BOSS.TEAM:C.TEAM_SIZE;
 const elite=league || !!tier,zone=kind==='zone'?L.get(id):null;
@@ -2948,6 +3006,8 @@ if(!opponents.length || opponents.some(x=>!M.DEX[x]))throw Error('无法识别�
 const candidates=[];
 tell('筛选可出战的队员…');
 const loans=zone||league?save.loans||[]:[];
+const mult=(type,types)=>types.reduce((q,t)=>q*(G.TYPE_CHART[type]?.[t]??1),1);
+const oppInfo=opponents.map(oid=>{const d=M.DEX[oid];return{d,typeKey:d.types.join('/')}});
 for(const m of [...M.allMons(),...loans]){
 if(!m?.uid || !M.DEX[m.id])continue;
 if(m.lent){
@@ -2956,13 +3016,24 @@ m.level=Math.min(m.level,C.MAX_LEVEL);
 if(m.sb>=0)m.sb=Math.min(m.sb,Math.round((C.SHINY_DEX?.MAX||0)*100));
 }else if(zone?M.can(m,'zone',id):league?M.can(m,'region',id):!(bloc?G.BlocBoss:G.CandyRun).allowed(m))continue;
 const unit={...m,level:Math.min(m.level,cap)},stats=M.cardStats(unit);
-const scores=opponents.map(oid=>{
-const d=M.DEX[oid],move=M.bestMoveAgainst(unit,d.types);
-if(!move)return 0;
-const mult=(type,types)=>types.reduce((q,t)=>q*(G.TYPE_CHART[type]?.[t]??1),1);
-const damage=(move.cat==='spec'?stats.spa/d.stats.spd:stats.atk/d.stats.def)*Math.max(1,move.power)*mult(move.type,d.types)*(M.DEX[m.id].types.includes(move.type)?1.5:1);
-const threat=Math.max(.25,...d.types.map(t=>mult(t,M.DEX[m.id].types)));
-return damage*Math.sqrt(stats.hp*(stats.def+stats.spd)/threat)*(1+stats.spe/1600);
+const monTypes=M.DEX[m.id].types,speFactor=1+stats.spe/1600,byType=new Map();
+const scores=oppInfo.map(({d,typeKey})=>{
+let entry=byType.get(typeKey);
+if(entry===undefined){
+const move=M.bestMoveAgainst(unit,d.types);
+if(!move)entry=null;
+else{
+const moveMult=mult(move.type,d.types);
+const stab=monTypes.includes(move.type)?1.5:1;
+const threat=Math.max(.25,...d.types.map(t=>mult(t,monTypes)));
+entry={move,moveMult,stab,sqrtTerm:Math.sqrt(stats.hp*(stats.def+stats.spd)/threat)};
+}
+byType.set(typeKey,entry);
+}
+if(!entry)return 0;
+const{move,moveMult,stab,sqrtTerm}=entry;
+const damage=(move.cat==='spec'?stats.spa/d.stats.spd:stats.atk/d.stats.def)*Math.max(1,move.power)*moveMult*stab;
+return damage*sqrtTerm*speFactor;
 });
 candidates.push({m,scores,legend:M.isLegend(m.id),key:elite?M.speciesOf(m):M.beingOf(m),score:scores.reduce((a,b)=>a+b,0)/scores.length});
 if(candidates.length%15===0)await rest();
@@ -2977,7 +3048,18 @@ if((elite && x.legend)|| G.Mega.byMega?.[x.m.id] || extras.has(x.key))continue;
 extras.add(x.key);shortlist.add(x);
 if(extras.size>=size*2)break;
 }
-for(let k=0;k<opponents.length;k++)for(const m of [...candidates].sort((a,b)=>b.scores[k]-a.scores[k]).slice(0,3))shortlist.add(m);
+for(let k=0;k<opponents.length;k++){
+let t0=null,t1=null,t2=null,s0=-Infinity,s1=-Infinity,s2=-Infinity;
+for(let i=0;i<candidates.length;i++){
+const c=candidates[i],s=c.scores[k];
+if(!t0||s>s0){t2=t1;s2=s1;t1=t0;s1=s0;t0=c;s0=s}
+else if(!t1||s>s1){t2=t1;s2=s1;t1=c;s1=s}
+else if(!t2||s>s2){t2=c;s2=s}
+}
+if(t0)shortlist.add(t0);
+if(t1)shortlist.add(t1);
+if(t2)shortlist.add(t2);
+}
 const squads=[],seen=new Set(),rng=seed(42);
 const budget=candy?12:24;
 function addSquad(members){
@@ -3460,7 +3542,7 @@ if(signal.aborted)throw UG_CANCEL;
 tell('手机分段试算中…');
 const game=await create();
 if(signal.aborted)throw UG_CANCEL;
-return trialTeams(game,structuredClone(input),tell,true,signal);
+return trialTeams(game,input,tell,true,signal);
 }
 async function undergroundReplay(src,currentUrl,check,root,dataRoot=root){
 const fail=reason=>{check.reason=reason;return null};
@@ -4159,9 +4241,11 @@ return{...loot,floors,mins:((b.end??b.steps)+1)*ug.STEP_MS/60000,rate:teamRate(t
 let bestScore =scoreBattle(baseBattle,pl.team),bestTeam =pl.team,bestEvs =pl.evs;
 const maxDex =getMaxClearedDex(save,meta);
 const ranked=[],scores=ratings.get(theme.key);
+const metaScope =ratingMetaScopeKey(maxDex,meta);
 for(const m of benchMons){
 if(!(ranked.length%16))await checkpoint();
-ranked.push({m,ev:scores?.get(m.uid)|| evalMonVsTheme(m,theme.key,maxDex,meta)});
+const ev =scores?.get(m.uid)|| evalMonVsThemeCached(m,theme.key,maxDex,meta,metaScope);
+ranked.push({m,ev});
 }
 ranked.sort((a,b)=>b.ev.score-a.ev.score);
 const trials=[];
@@ -4226,24 +4310,82 @@ const cls =best.mins>userCap || !onTime.length || isRush ? 'warn':(best.sf >= 50
 const note =`约 ${best.mins}分 · ${bonusStr} · 预计神奇糖果~${best.candy.toFixed(2)} · 传说晶洞~${best.g3.toFixed(2)}${megaStr}${savedMins >= 10 ? `（比1层省${savedMins}分）`:''}`;
 return{floor:best.sf,tag,cls,note,mins:best.mins,sim:best.sim};
 }
-function evalMonVsTheme(mon,themeKey,maxDex,meta){
+const RATING_CACHE =new Map();
+const RATING_CACHE_MAX =8192;
+let ratingScope;
+const RATING_OBJ_IDS =new WeakMap();
+let ratingObjSeq =1;
+function ratingObjId(obj){
+if(!obj || typeof obj !== 'object')return 0;
+let id =RATING_OBJ_IDS.get(obj);
+if(!id)RATING_OBJ_IDS.set(obj,(id =ratingObjSeq++));
+return id;
+}
+function ratingMonKey(m){
+const up =m.taste?.up ? Object.entries(m.taste.up).filter(([,v])=> v).sort((a,b)=> a[0].localeCompare(b[0])).map(([k,v])=> `${k}${v}`).join(''):'';
+const ban =m.ban?.length ? [...m.ban].sort().join('.'):'';
+return `${m.uid ? 1:0}:${m.id}:${m.level || 5}:${Math.floor(m.rank || 0)}:${m.shiny ? 1:0}:${m.lent ? 1:0}:${m.foe ? 1:0}:${m.sb ?? ''}:${m.statMult || 1}:${m.hpMult || 1}:${m.taste?.h || ''}:${up}:${ban}`;
+}
+function ratingMetaScopeKey(maxDex,meta){
+const cfg =meta.rawCfg ||{},ug =meta.ugCfg ||{};
+return JSON.stringify([
+ratingObjId(meta),ratingObjId(meta.dex),ratingObjId(meta.moves),ratingObjId(meta.typeChart),ratingObjId(cfg),ratingObjId(ug),
+maxDex,meta.ugStateKey || '',meta.shinyByRegion || null,meta.shinyBonus ?? '',meta.arceusBonus || 0,
+meta.rankMax ?? '',meta.rankStat ?? '',meta.tastesCfg || null,
+cfg.LEVEL_GAP ?? '',cfg.ENEMY_DAMAGE?.trainer ?? '',cfg.HP_LEVEL_MAX ?? '',cfg.HP_LEVEL_SCALE ?? '',cfg.HP_BOOST ?? '',
+cfg.MOVE_BLACKLIST || null,cfg.MULTI_HIT || null,cfg.ACC_CURVE || null,
+ug.GUARD_POOL ?? '',ug.GUARD_MULT ?? '',ug.FOE_RANKS || null,meta.guardRule?.range || null
+]);
+}
+function evalMonVsThemeCached(mon,themeKey,maxDex,meta,metaScope =ratingMetaScopeKey(maxDex,meta),getCtx =null){
+if(ratingScope !== metaScope){RATING_CACHE.clear();ratingScope =metaScope;}
+const ck =`${themeKey}|${ratingMonKey(mon)}`;
+if(RATING_CACHE.has(ck)){
+const hit =RATING_CACHE.get(ck);
+RATING_CACHE.delete(ck);
+RATING_CACHE.set(ck,hit);
+return hit;
+}
+const ev =evalMonVsTheme(mon,themeKey,maxDex,meta,getCtx ? getCtx(mon):null);
+while(RATING_CACHE.size >= RATING_CACHE_MAX){
+RATING_CACHE.delete(RATING_CACHE.keys().next().value);
+}
+RATING_CACHE.set(ck,ev);
+return ev;
+}
+function evalMonVsTheme(mon,themeKey,maxDex,meta,ctx =null){
 const pools =getThemePools(themeKey,maxDex,meta),th =meta.themeMap[themeKey];
-const d =resolveDex(mon.id,meta);
+const d =ctx ? ctx.d:resolveDex(mon.id,meta);
 if(!d || mon.id === 132)return{score:0,atkMult:1,defMult:1,weakFrac:0,hasQuadThemeWeak:false,wildXts:[],guardChunks:[],sustain:0};
-const cMon =compileMon(mon,meta),lvGap =meta.rawCfg.LEVEL_GAP ?? 1.06,chart =meta.typeChart;
+const lvGap =meta.rawCfg.LEVEL_GAP ?? 1.06,chart =meta.typeChart;
 const enemyMult =meta.rawCfg.ENEMY_DAMAGE?.trainer ?? 0.9;
+const cMon =ctx ? ctx.cMon:compileMon(mon,meta);
+const lvMultA2F =ctx ? ctx.lvMultA2F:(lvGap **(cMon.level - 100));
+const lvMultF2A =ctx ? ctx.lvMultF2A:(lvGap **(100 - cMon.level));
+const pairCache =ctx?.pairCache;
+const matchup =foe =>{
+let pair =pairCache?.get(foe.uid);
+if(!pair){
+const lva =foe.level === 100 ? lvMultA2F:null;
+const lvf =foe.level === 100 ? lvMultF2A:null;
+const a2f =matchupTurns(cMon,foe,1,lvGap,chart,lva),f2a =matchupTurns(foe,cMon,enemyMult,lvGap,chart,lvf);
+const ratio =f2a.turns / a2f.turns;
+pair ={ratio,xt:Math.log2(ratio),aEff:a2f.eff,fEff:f2a.eff};
+if(pairCache)pairCache.set(foe.uid,pair);
+}
+return pair;
+};
 const wildXts =[];let sA =0,sD =0,wc =0,wXtSum =0;
 for(const wf of pools.sWild){
-const a2f =matchupTurns(cMon,wf,1,lvGap,chart),f2a =matchupTurns(wf,cMon,enemyMult,lvGap,chart);
-const xt =Math.log2(f2a.turns / a2f.turns);
-wildXts.push(xt);wXtSum += xt;sA += a2f.eff;sD += f2a.eff;
-if(f2a.eff >= 2)wc++;
+const pair =matchup(wf);
+wildXts.push(pair.xt);wXtSum += pair.xt;sA += pair.aEff;sD += pair.fEff;
+if(pair.fEff >= 2)wc++;
 }
 const guardChunks =[];let gXtSum =0;
 for(const gf of pools.sGuard){
-const a2f =matchupTurns(cMon,gf,1,lvGap,chart),f2a =matchupTurns(gf,cMon,enemyMult,lvGap,chart);
-guardChunks.push(Math.min(6.0,f2a.turns / a2f.turns));
-gXtSum += Math.log2(f2a.turns / a2f.turns);
+const pair =matchup(gf);
+guardChunks.push(Math.min(6.0,pair.ratio));
+gXtSum += pair.xt;
 }
 const thDef =th.types.reduce((s,t)=> s + typeEff(t,d.types,chart),0)/ Math.max(1,th.types.length);
 const hasQuadThemeWeak =th.types.some(t => typeEff(t,d.types,chart)>= 4);
@@ -4455,18 +4597,32 @@ const themes =meta.themes,ug =meta.ugCfg;
 const eligible =poolMons.filter(m =>{const d =resolveDex(m.id,meta);return d && m.id !== 132 && !d.baby &&(m.level || 1)>= 25;});
 if(!eligible.length)return [];
 const evalMap =new Map(),topUidSet =new Set();
-for(const th of themes){
-const arr =[];
-if(!ratings.has(th.key))ratings.set(th.key,new Map());
-const byUid =ratings.get(th.key);
+const metaScope =ratingMetaScopeKey(maxDex,meta);
+const lvGap =meta.rawCfg.LEVEL_GAP ?? 1.06;
+for(const th of themes)if(!ratings.has(th.key))ratings.set(th.key,new Map());
+let checked =0;
 for(const m of eligible){
-if(!(arr.length%32))await checkpoint();
-let ev =byUid.get(m.uid);
-if(!ev){ev =evalMonVsTheme(m,th.key,maxDex,meta);byUid.set(m.uid,ev);}
-let byT =evalMap.get(m.uid);if(!byT)evalMap.set(m.uid,(byT ={}));
-byT[th.key] =ev;
-arr.push({uid:m.uid,sc:ev.score,loan:!!m.lent});
+let ctx;
+const getCtx =()=>{
+if(!ctx){
+const cMon =compileMon(m,meta);
+ctx ={d:resolveDex(m.id,meta),cMon,pairCache:new Map(),
+lvMultA2F:lvGap **(cMon.level - 100),lvMultF2A:lvGap **(100 - cMon.level)};
 }
+return ctx;
+};
+const byT ={};
+for(const th of themes){
+if(!(checked++ % 32))await checkpoint();
+const byUid =ratings.get(th.key);
+let ev =byUid.get(m.uid);
+if(!ev){ev =evalMonVsThemeCached(m,th.key,maxDex,meta,metaScope,getCtx);byUid.set(m.uid,ev);}
+byT[th.key] =ev;
+}
+evalMap.set(m.uid,byT);
+}
+for(const th of themes){
+const arr =eligible.map(m =>({uid:m.uid,sc:evalMap.get(m.uid)[th.key].score,loan:!!m.lent}));
 arr.sort((a,b)=> b.sc - a.sc);
 for(const x of arr.filter(x=>!x.loan).slice(0,Math.max(22,totalRuns * 3)))topUidSet.add(x.uid);
 for(const x of arr.filter(x=>x.loan).slice(0,totalRuns))topUidSet.add(x.uid);
@@ -5204,7 +5360,7 @@ meta.arceusBonus=forms.size && forms.size>=Object.values(meta.dex).filter(d=>bas
 ug.availableLoot =undergroundItems(save,meta);
 const key =JSON.stringify([getSeedKey(save),meta.shinyByRegion,meta.arceusBonus,maxDex,ug.availableLoot.map(it=>it.id)]);
 if(meta.ugStateKey!==key){
-SIM_CACHE.clear();LOOT_EV_CACHE.clear();REPLAY_CACHE.clear();waveLock =null;
+SIM_CACHE.clear();LOOT_EV_CACHE.clear();REPLAY_CACHE.clear();RATING_CACHE.clear();waveLock =null;
 meta.ugStateKey =key;
 }
 }
@@ -5866,7 +6022,7 @@ const mask =document.createElement('div');
 mask.id ='puh-mask';
 mask.innerHTML =`<div id="puh-panel">
       <div class="puh-head">
-        <div class="puh-title">⛏️ 地下助手 <span style="font-size:11px;color:#93c5fd">v3.16.7</span> <span id="puh-quota" class="puh-subpill">加载中</span></div>
+        <div class="puh-title">⛏️ 地下助手 <span style="font-size:11px;color:#93c5fd">v3.16.8</span> <span id="puh-quota" class="puh-subpill">加载中</span></div>
         <div style="display:flex;gap:5px"><button class="puh-btn" id="puh-refresh">🔄 重算</button><button class="puh-btn" id="puh-close">✕</button></div>
       </div>
       <div class="puh-tabs">
@@ -6921,7 +7077,7 @@ const checkpoint =async()=>{
 if(performance.now()-lastSlice>12){await sleepMs(0);lastSlice=performance.now();}
 if(isStale())throw UG_CANCEL;
 };
-if(force){waveLock =null;SIM_CACHE.clear();FOE_COMPILE_CACHE.clear();LOOT_EV_CACHE.clear();REPLAY_CACHE.clear();shinyWatchCache.key ='';}
+if(force){waveLock =null;SIM_CACHE.clear();FOE_COMPILE_CACHE.clear();LOOT_EV_CACHE.clear();REPLAY_CACHE.clear();RATING_CACHE.clear();shinyWatchCache.key ='';}
 const body =document.getElementById('puh-body');
 const ugBar =document.getElementById('puh-ug-bar');
 if(ugBar)ugBar.style.display =['shiny','egg','mega','fossil','slots'].includes(state.tab)? 'none':'flex';

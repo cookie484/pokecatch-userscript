@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Poke'Catch 地下、团战、路闪与Mega石助手
 // @namespace    pokecatch-ug-helper
-// @version      3.16.6
+// @version      3.16.7
 // @description  路闪选路与自动用果（含室内形态遇敌、目标改道记录与无害弹窗自关）、Mega 保底与刷图、团战重抽、未来蛋序、地下 Mega 晶洞与神奇糖果优先、全起点重放和前瞻排班、可选好友借将与一键发车、化石与机台预测、五类挑战配队对比
 // @match        https://pokecatch-online.app/*
 // @grant        none
@@ -398,20 +398,34 @@ if(res.url && !isTrustedGameScriptUrl(res.url))return false;
 const ct =res.headers?.get?.('content-type');
 return !ct || JS_CONTENT_TYPE_RE.test(ct);
 }
-async function fetchCached(url){
+async function timedRead(task,ms,label,controller){
+let timer;
+try{
+return await Promise.race([task,new Promise((_,reject)=>{
+timer=setTimeout(()=>{
+reject(Error(label+'超时'));
+controller?.abort();
+},ms);
+})]);
+}finally{clearTimeout(timer);}
+}
+async function fetchCached(url,ms,label){
 if(!isTrustedGameScriptUrl(url))return '';
 try{
 if('caches' in window){
-const hit =await caches.match(url,{ignoreVary:true});
-if(isJsResponse(hit)){const t =await hit.text();if(t)return t;}
+const text=await timedRead((async()=>{
+const hit=await caches.match(url,{ignoreVary:true});
+return isJsResponse(hit)?hit.text():'';
+})(),600,'读取浏览器缓存');
+if(text)return text;
 }
 }catch{}
-const f =origFetch || window.fetch;
-try{
-const r =await f(url,{cache:'force-cache',mode:'same-origin',credentials:'same-origin'});
-if(isJsResponse(r)){const t =await r.text();if(t)return t;}
-}catch{}
-return '';
+const controller=new AbortController(),f=origFetch||window.fetch;
+return timedRead((async()=>{
+const r=await f(url,{cache:'force-cache',mode:'same-origin',credentials:'same-origin',signal:controller.signal});
+if(!isJsResponse(r))throw Error(label+'响应无效');
+return r.text();
+})(),ms,label,controller);
 }
 function calcMovePower(mk,cfg,moves,opts =null){
 if(!opts?.learn && cfg.SIGNATURE_POWER?.[mk] != null)return cfg.SIGNATURE_POWER[mk];
@@ -582,8 +596,25 @@ if(h[213])h[213].learnAll.push([101,'toxic',213]);
 moves['become-god'] ={name:'Devenir Dieu',type:'normal',power:999,acc:100,cat:'phys'};
 if(h[399])h[399].learnAll.push([101,'become-god',399]);
 }
-async function loadMeta(force =false){
-if(META && !force){scanDomNames(META.domNames);return META;}
+let metaPending=null;
+async function loadMeta(force=false,onProgress){
+if(!metaPending){
+if(META&&!force){scanDomNames(META.domNames);return META;}
+if(force)META=null;
+const job={stage:'正在定位游戏主文件…'};
+metaPending=job;
+job.promise=readMeta(stage=>{
+job.stage=stage;
+job.notify?.(stage);
+}).finally(()=>{metaPending=null});
+}
+if(onProgress){
+metaPending.notify=onProgress;
+onProgress(metaPending.stage);
+}
+return metaPending.promise;
+}
+async function readMeta(progress){
 if(new URL(location.href).origin !== ALLOWED_ORIGIN)throw new Error('仅支持在 pokecatch-online.app 运行');
 const byKey ={},byLower ={},byId ={},domNames =scanDomNames({}),scannedFiles =[];
 let appText ='';
@@ -597,84 +628,72 @@ if(isTrustedGameScriptUrl(e.name))urlSet.add(e.name);
 const isApp =u => /\/app\.[a-z0-9._-]+\.js(?:[?#]|$)/i.test(u);
 const pageFiles =[...urlSet];
 const selectedApps =new Set(pageFiles.filter(isApp));
-const fetchMemo =new Map();
-const fetchText =url =>{
-if(!isTrustedGameScriptUrl(url))return Promise.resolve('');
-let p =fetchMemo.get(url);
-if(!p){
-p =fetchCached(url);
-fetchMemo.set(url,p);
-}
-return p;
-};
-const cacheTask =(async()=>{
-const urls =[];
-try{
-if('caches' in window){
-const names =await caches.keys();
-const bucketResults =await Promise.allSettled(names.map(async cn =>{
-const c =await caches.open(cn);
-const reqs =await c.keys();
-return reqs.map(r => r.url).filter(isTrustedGameScriptUrl);
+const bootUrls=selectedApps.size?[]:pageFiles.filter(u=>/boot(\.[a-z0-9]+)?\.js(?:[?#]|$)/i.test(u));
+const cacheTask=timedRead((async()=>{
+if(!('caches' in window))return [];
+const names=await caches.keys();
+const buckets=await Promise.allSettled(names.map(async name=>{
+const bucket=await caches.open(name);
+return(await bucket.keys()).map(r=>r.url).filter(isTrustedGameScriptUrl);
 }));
-for(const r of bucketResults)if(r.status === 'fulfilled')urls.push(...r.value);
-}
-}catch{}
-return urls;
-})();
-const bootUrls =!selectedApps.size
-? pageFiles.filter(u => /boot(\.[a-z0-9]+)?\.js(?:[?#]|$)/i.test(u))
-:[];
-const bootTask =(async()=>{
-const discovered =[];
-const bootResults =await Promise.allSettled(bootUrls.map(async bu =>{
-const bCode =await fetchText(bu);
-if(!bCode)return [];
-const found =[];
-for(const m of bCode.match(/["']([^"']*(?:app|lang-zh)[^"']*\.js)["']/gi)|| []){
-const url =new URL(m.slice(1,-1),bu).href;
-if(isTrustedGameScriptUrl(url))found.push(url);
-}
-return found;
-}));
-for(const r of bootResults)if(r.status === 'fulfilled')discovered.push(...r.value);
-return discovered;
-})();
-const [cacheRes,bootRes] =await Promise.allSettled([cacheTask,bootTask]);
-if(cacheRes.status === 'fulfilled'){
-for(const u of cacheRes.value)urlSet.add(u);
-}
-if(bootRes.status === 'fulfilled'){
-for(const url of bootRes.value){
+return buckets.flatMap(r=>r.status==='fulfilled'?r.value:[]);
+})(),1200,'读取缓存目录').catch(error=>({error}));
+if(bootUrls.length){
+progress('正在读取游戏启动文件…');
+const boot=await Promise.allSettled(bootUrls.map(u=>fetchCached(u,5000,'游戏启动文件')));
+for(const [i,r] of boot.entries()){
+if(r.status!=='fulfilled')continue;
+for(const m of r.value.match(/["']([^"']*(?:app|lang-zh)[^"']*\.js)["']/gi)||[]){
+const url=new URL(m.slice(1,-1),bootUrls[i]).href;
+if(!isTrustedGameScriptUrl(url))continue;
 if(isApp(url))selectedApps.add(url);
 urlSet.add(url);
 }
 }
-const skipRe =/supabase|gtag|analytics|cloudflareinsights|plausible|sentry/i;
-const toFetch =[];
-for(const u of urlSet){
-if(!isTrustedGameScriptUrl(u))continue;
-if(isApp(u)&& selectedApps.size && !selectedApps.has(u))continue;
-if(skipRe.test(u))continue;
-toFetch.push(u);
+if(!selectedApps.size&&boot.some(r=>r.status==='rejected'))throw Error('游戏启动文件读取失败或超时，请刷新游戏后重试');
 }
-const fetchedSlots =new Array(toFetch.length);
-let nextIdx =0;
-const workerCount =Math.min(6,toFetch.length);
-await Promise.all(Array.from({length:workerCount},async()=>{
-while(nextIdx < toFetch.length){
-const i =nextIdx++;
-const u =toFetch[i];
-try{
-const text =await fetchText(u);
-if(text)fetchedSlots[i] ={src:u,short:new URL(u,location.href).pathname.split('/').pop(),text};
-}catch{}
+let appUrls=[...selectedApps];
+if(!appUrls.length){
+progress('正在缓存中查找游戏主文件…');
+const cached=await cacheTask;
+if(cached.error)throw Error('无法读取游戏缓存目录，请刷新游戏后重试');
+appUrls=[...new Set(cached.filter(isApp))];
 }
-}));
-const fetched =fetchedSlots.filter(Boolean);
+progress('正在读取游戏主文件…');
+const skipRe=/supabase|gtag|analytics|cloudflareinsights|plausible|sentry/i;
+const mainUrls=appUrls.filter(src=>!skipRe.test(src));
+const appTask=(async()=>{
+const files=[];
+for(let i=0;i<mainUrls.length;i+=2){
+const batch=mainUrls.slice(i,i+2);
+const texts=await Promise.all(batch.map(src=>fetchCached(src,15000,'游戏主文件')));
+texts.forEach((text,j)=>files.push({src:batch[j],text}));
+}
+return files;
+})();
+async function loadNames(){
+const cached=await cacheTask;
+if(!cached.error)for(const url of cached)urlSet.add(url);
+const urls=[...urlSet].filter(u=>!isApp(u)&&!bootUrls.includes(u)&&
+!skipRe.test(u)&&!/\/vendor-three[.-]/i.test(u))
+.sort((a,b)=>Number(/zh-hans/i.test(b))-Number(/zh-hans/i.test(a)));
+for(let i=0;i<urls.length;i+=4){
+const batch=urls.slice(i,i+4);
+const texts=await Promise.allSettled(batch.map(u=>fetchCached(u,3000,'名称文件')));
+for(const [j,r] of texts.entries()){
+if(r.status!=='fulfilled'||!r.value||!/[\u4e00-\u9fff]/.test(r.value))continue;
+extractI18n(r.value,byKey,byLower,byId);
+const short=new URL(batch[j]).pathname.split('/').pop();
+if(short&&!scannedFiles.includes(short))scannedFiles.push(short);
+}
+}
+}
+const namesReady=loadNames().catch(err=>console.warn('[探险] 名称补充失败',err.message));
+const fetched=await appTask;
+progress('正在校验游戏规则…');
+await new Promise(resolve=>setTimeout(resolve,0));
 const bundles =[];
 for(const it of fetched){
-if(!isApp(it.src))continue;
 const root=it.text.match(/(?:^|[^\w$.])([A-Za-z_$][\w$]*)\.POKEDEX=\[/)?.[1];
 if(root && it.text.includes(root+'.CONFIG={'))bundles.push({...it,root});
 }
@@ -698,7 +717,6 @@ let battleText=bundle.text;
 const dataRoot=appText.match(/\.\.\.([A-Za-z_$][\w$]*)\.UNOWN\.ids\b/)?.[1] ||
 appText.match(/([A-Za-z_$][\w$]*)\.CHANGELOG\?\.\[0\]\?\.title/)?.[1] || root;
 if(!known){
-META=null;
 const baseline=engineRules.modules;
 if(root!==baseline.root)appText=appText.replaceAll(root+'.',()=>baseline.root+'.');
 if(dataRoot!==baseline.read)throw Error('游戏数据读取接口变化，请更新助手');
@@ -714,13 +732,8 @@ const pos=appText.indexOf(key+open);
 return pos<0 ? null:extractBlock(appText,pos+key.length,open,open==='[' ? ']':'}');
 };
 auditAntiCheat(bundle.text);
-const i18nFiles =fetched
-.filter(it => it.text !== bundle.text &&(/zh|i18n|lang|locale|dex|mon|name/i.test(it.src)|| /[\u4e00-\u9fff]{2,}/.test(it.text)))
-.sort((a,b)=>(/zh-hans/i.test(b.src)? 1:0)-(/zh-hans/i.test(a.src)? 1:0));
-for(const it of i18nFiles){
-extractI18n(it.text,byKey,byLower,byId);
-if(it.short)scannedFiles.push(it.short);
-}
+progress('正在解析图鉴和战斗数据…');
+await new Promise(resolve=>setTimeout(resolve,0));
 const stubA ={CHANGELOG:[{title:'v2'}],STORY:{REGIONS:[]}};
 const rawCfg=evalLit(dataBlock('CONFIG'),stubA,dataRoot)||{};
 const moves=evalLit(dataBlock('MOVES'))||{};
@@ -853,6 +866,7 @@ if(tos.length){evos[fid] =tos;for(const t of tos)(preEvos[t] ||= []).push(fid);}
 const parent ={};
 const findRoot =x =>{if(parent[x] == null)parent[x] =x;while(parent[x] !== x){parent[x] =parent[parent[x]];x =parent[x];}return x;};
 for(const [f,tos] of Object.entries(evos))for(const t of tos){const ra =findRoot(+f),rb =findRoot(t);if(ra !== rb)parent[Math.max(ra,rb)] =Math.min(ra,rb);}
+await new Promise(resolve=>setTimeout(resolve,0));
 const dex ={};let baseCount =0;
 const rawDexArr=evalLit(dataBlock('POKEDEX','['))|| [];
 if((!rawDexArr.length && !blocked.dispatch)|| !rawCfg.SAVE_KEY)throw new Error('游戏图鉴或存档配置解析失败');
@@ -1008,8 +1022,8 @@ let replay=rawCfg.SOLO && !mapError ? await undergroundReplay(battleText,current
 if(blocked.practice)delete replayCheck.practice;
 if(blocked.dispatch){replay=null;replayCheck.reason=blocked.dispatch;}
 if(!known && !replay)blocked.dispatch=replayCheck.reason || mapError;
-META ={
-blocked,saveKey,shinyBonus,version:bundle.text.match(/[\w$]+\.CHANGELOG=\[\{[^}]*?\b(v\d+\.\d+\.\d+)/)?.[1] || '未知',rankStat:ugCfg.RANK_STAT,rankMax:ugCfg.RANK_MAX,
+const meta ={
+namesReady,blocked,saveKey,shinyBonus,version:bundle.text.match(/[\w$]+\.CHANGELOG=\[\{[^}]*?\b(v\d+\.\d+\.\d+)/)?.[1] || '未知',rankStat:ugCfg.RANK_STAT,rankMax:ugCfg.RANK_MAX,
 femaleForms,seasonForms,vivillonZones,rawCfg,tastesCfg,typeChart,moves,statusMoves,hasMoves:Object.keys(moves).length>=50,
 ugCfg,ugTeamRules:{oneMega:oneMegaPerTeam},
 themes,themeMap:Object.fromEntries(themes.map(t => [t.key,t])),
@@ -1021,10 +1035,12 @@ evos,preEvos,evoFull,rootOf:id => findRoot(baseOfId(id,dex)),
 guardRule,dex,byKey,byLower,byId,domNames,
 compiledMoveCache:new Map(),poolCache:new Map(),crnScenarioCache:new Map(),
 wildRoutePoolCache:new Map(),chapterClimateCache:new Map(),megaPlanCache:{key:'',plan:null},
-statsInfo:{baseCount,formCount,megaCount,moveCount:Object.keys(moves).length,statusCount:Object.keys(statusMoves).length,scannedFiles:[...new Set(scannedFiles)]}
+statsInfo:{baseCount,formCount,megaCount,moveCount:Object.keys(moves).length,statusCount:Object.keys(statusMoves).length,scannedFiles}
 };
-buildAllLearnAll(META);
-return META;
+await new Promise(resolve=>setTimeout(resolve,0));
+buildAllLearnAll(meta);
+META=meta;
+return meta;
 }
 function resolveDex(id,meta){
 if(meta.dex[id])return meta.dex[id];
@@ -5850,7 +5866,7 @@ const mask =document.createElement('div');
 mask.id ='puh-mask';
 mask.innerHTML =`<div id="puh-panel">
       <div class="puh-head">
-        <div class="puh-title">⛏️ 地下助手 <span style="font-size:11px;color:#93c5fd">v3.16.6</span> <span id="puh-quota" class="puh-subpill">加载中</span></div>
+        <div class="puh-title">⛏️ 地下助手 <span style="font-size:11px;color:#93c5fd">v3.16.7</span> <span id="puh-quota" class="puh-subpill">加载中</span></div>
         <div style="display:flex;gap:5px"><button class="puh-btn" id="puh-refresh">🔄 重算</button><button class="puh-btn" id="puh-close">✕</button></div>
       </div>
       <div class="puh-tabs">
@@ -6910,11 +6926,23 @@ const body =document.getElementById('puh-body');
 const ugBar =document.getElementById('puh-ug-bar');
 if(ugBar)ugBar.style.display =['shiny','egg','mega','fossil','slots'].includes(state.tab)? 'none':'flex';
 const message ={egg:'正在核对未来蛋序…',shiny:'正在扫描未来路闪与遇敌池…',mega:'正在解析 Mega 石与天气突袭…',fossil:'正在核对化石领取顺序…',slots:'正在计算机台奖励…'};
-body.innerHTML =`<div style="padding:24px;text-align:center;color:#9ca3af">${message[state.tab] || '正在运行地下抽样模拟…'}</div>`;
-await new Promise(r => setTimeout(r,16));
-try{
-const meta =await loadMeta(force),save =readSave(meta.saveKey),paris =getParisTime();
+const quota=document.getElementById('puh-quota');
+const showStage=text=>{
 if(isStale())return;
+body.innerHTML='<div style="padding:24px;text-align:center;color:#9ca3af">'+esc(text)+'</div>';
+};
+let loading=true;
+quota.textContent='加载中';
+showStage('正在准备游戏数据…');
+await new Promise(r=>setTimeout(r,16));
+try{
+if(isStale())return;
+const meta=await loadMeta(force,showStage);
+if(isStale())return;
+showStage('正在读取存档…');
+await new Promise(r=>setTimeout(r,0));
+if(isStale())return;
+const save=readSave(meta.saveKey),paris=getParisTime();
 const under =save.under ||{},ug =meta.ugCfg;
 ug.megaOpen =!!meta.regions.find(r=>r.key === 'kalos' && !r.wip);
 const nextPlan =meta.rawCfg.SOLO && save.trainer?.id!=null && save.trainer.since!=null ?
@@ -6925,7 +6953,9 @@ const maxSlots =Math.max(ug.SLOTS + extra,(under.slots || []).length);
 const maxDaily =ug.PER_DAY + ug.PER_BOUGHT.slice(0,extra).reduce((a,b)=> a + b,0);
 const isToday =under.day === paris.day,sentToday =isToday ?(under.sent || 0):0;
 const remainRuns =Math.max(0,maxDaily - sentToday),remainBatches =Math.ceil(remainRuns / Math.max(1,maxSlots));
-document.getElementById('puh-quota').textContent =`剩 ${remainRuns}/${maxDaily} · ${maxSlots}槽`;
+loading=false;
+showStage(message[state.tab] ||(state.tab==='raid'?'正在读取团战…':'正在运行地下抽样模拟…'));
+quota.textContent =`剩 ${remainRuns}/${maxDaily} · ${maxSlots}槽`;
 document.getElementById('puh-clock').textContent =`距重置 ${paris.hLeft}h ${paris.mLeft}m`;
 if(!state.customTheme || !meta.themeMap[state.customTheme])state.customTheme =meta.themes[0].key;
 if(meta.blocked[state.tab]){
@@ -7151,7 +7181,10 @@ return `<div class="puh-card${draw === rk ? ' hl':''}"><div class="puh-card-hd">
 }
 }catch(err){
 if(err===UG_CANCEL || isStale())return;
-body.innerHTML =`<div class="puh-card"><b style="color:#f87171">读取失败：</b>${esc(err.message || err)}</div>`;
+if(loading)quota.textContent='加载失败';
+body.innerHTML ='<div class="puh-card"><b style="color:#f87171">读取失败：</b>'+esc(err.message||err)+
+(loading?'<div><button class="puh-btn" id="puh-load-retry">重新加载</button></div>':'')+'</div>';
+if(loading)body.querySelector('#puh-load-retry').onclick=()=>renderAll(false);
 }finally{if(mySeq===renderSeq && !ugDispatchState.busy)META?.replay?.stop();}
 }
 onRaidDataUpdated =()=>{if(mask.classList.contains('open')&& state.tab === 'raid')renderAll(false);};
